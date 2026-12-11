@@ -61,3 +61,23 @@ def test_compare_images_adds_diff(cfg, tmp_path):
                          extractor=fake_extractor([WeekExtraction(date(2026, 11, 23), date(2026, 11, 27), []),
                                                    WeekExtraction(date(2026, 11, 30), date(2026, 12, 4), [])]))
     assert r["ok"] is True and r["diff"]["only_events"] == 1
+
+
+def test_truncated_image_title_matches_full_title():
+    full = "Wiz + GitHub Governance- Pull Request Enforcement - Office Hours"
+    for cut in ("Wiz + GitHub Governance- Pull Request En...", "Wiz + GitHub Governance- Pull Request En…"):
+        d = shadow_diff([[pe("2026-12-08", full, "14:00", "15:00")]], [[pe("2026-12-08", cut, "14:00", "15:00")]])
+        assert (d["only_events"], d["only_images"], d["time_mismatch"]) == (0, 0, 0)
+
+
+def test_all_day_end_forms_match():
+    ev_ = ParsedEvent("2026-12-15T00:00:00", "2026-12-16T00:00:00", "Onsite week")
+    ev_.all_day = True
+    img = ParsedEvent("2026-12-15T00:00:00", "2026-12-15T23:59:00", "Onsite week")
+    d = shadow_diff([[ev_]], [[img]])
+    assert d["time_mismatch"] == 0 and d["only_events"] == 0 and d["only_images"] == 0
+
+
+def test_real_time_change_still_counted():
+    d = shadow_diff([[pe("2026-12-08", "Review", "14:00", "15:00")]], [[pe("2026-12-08", "Review", "15:00", "16:00")]])
+    assert d["time_mismatch"] == 1

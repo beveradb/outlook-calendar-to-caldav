@@ -583,10 +583,20 @@ def shadow_diff(events_weeks: list, image_weeks: list) -> dict:
                 st, en = _norm_local(ev.start_datetime), _norm_local(ev.end_datetime)
                 if st is None:
                     continue
+                if en is not None and st.time() == _time.min and en.time() == _time(23, 59) and en.date() == st.date():
+                    en = _dt.combine(st.date() + timedelta(days=1), _time.min)   # all-day, Bedrock's form
                 g.setdefault((norm_title(ev.title), st.date()), []).append((st, en, ev.title))
         return {k: sorted(v, key=lambda x: (x[0], x[1] or x[0])) for k, v in g.items()}
 
     a, b = group(events_weeks), group(image_weeks)
+    # Outlook's list cuts long titles ("… Request En..."), and Bedrock reads them as shown: match a
+    # truncated image title to the one full title on that day that it is a prefix of.
+    for key in [k for k in b if k[0].endswith(("...", "…")) and k not in a]:
+        prefix = key[0].rstrip(".…").rstrip()
+        full = [k for k in a if k[1] == key[1] and k[0].startswith(prefix)]
+        if len(full) == 1:
+            b.setdefault(full[0], []).extend(b.pop(key))
+            b[full[0]].sort(key=lambda x: (x[0], x[1] or x[0]))
     out = {"only_events": 0, "only_images": 0, "time_mismatch": 0, "details": []}
     for key in sorted(set(a) | set(b), key=lambda k: (k[1], k[0])):
         xa, xb = a.get(key, []), b.get(key, [])
