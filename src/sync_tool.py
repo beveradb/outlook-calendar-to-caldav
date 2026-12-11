@@ -616,7 +616,7 @@ def _same_event(obj, ical: str) -> bool:
     def key(text):
         ve = next(c for c in Calendar.from_ical(text).walk() if c.name == "VEVENT")
         return tuple(ve.get(k).to_ical() if ve.get(k) is not None else None
-                     for k in ("summary", "dtstart", "dtend", "description", "url")) + \
+                     for k in ("summary", "dtstart", "dtend", "description", "url", "location")) + \
             (str(ve["dtstart"].params.get("TZID", "")) if ve.get("dtstart") is not None else "",)
     try:
         return key(getattr(obj, "data", None) or str(obj)) == key(ical)

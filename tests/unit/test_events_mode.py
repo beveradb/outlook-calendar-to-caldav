@@ -102,3 +102,12 @@ def test_all_day_event_synced_as_date(cfg, tmp_path):
 def test_unknown_keys_ignored(cfg, tmp_path):
     r = run(cfg, tmp_path, [(W0, [evj("2026-11-24", response="none", row=3)]), (W1, [])])
     assert r["ok"] is True and r["created"] == 1
+
+
+def test_changed_location_is_reput(cfg, tmp_path):
+    uid = _stable_uid("Review", "2026-11-24T14:00:00")
+    pe = ParsedEvent("2026-11-24T14:00:00", "2026-11-24T15:00:00", "Review", location="Room 1")
+    ical, _ = map_parsed_event_to_ical(pe, uid=uid)
+    r = run(cfg, tmp_path, [(W0, [evj("2026-11-24", "Review", "14:00", "15:00", location="Room 2")]), (W1, [])],
+            existing={f"https://cal/x/{uid}.ics": ical})
+    assert r["created"] == 1 and r["unchanged"] == 0
