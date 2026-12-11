@@ -529,15 +529,79 @@ def load_events_file(events_path: str) -> list:
 
 
 def sync_from_events(config_filepath: str, events_path: str, dry_run: bool = False,
-                     client_factory=None, now=None, archive_dir=None, expect_weeks=None) -> dict:
-    """Sync the agent's Accessibility read of Outlook (--events) with the same rails as images."""
+                     client_factory=None, now=None, archive_dir=None, expect_weeks=None,
+                     compare_images=None, extractor=None) -> dict:
+    """Sync the agent's Accessibility read of Outlook (--events) with the same rails as images.
+    With compare_images (shadow check), also read those captures with Bedrock and add a
+    `diff` to the result. The diff never changes what is written."""
     config = Config.load_from_file(config_filepath)
     try:
         raw = load_events_file(events_path)
     except (OSError, ValueError) as e:
         return _empty_result("events", f"could not read events file: {e}")
-    return _sync_weeks(config, raw, "events", dry_run=dry_run, client_factory=client_factory,
-                       now=now, archive_dir=archive_dir, expect_weeks=expect_weeks)
+    result = _sync_weeks(config, raw, "events", dry_run=dry_run, client_factory=client_factory,
+                         now=now, archive_dir=archive_dir, expect_weeks=expect_weeks)
+    if compare_images:
+        result["diff"] = _compare_with_images(config, [evs for _, _, evs in raw], compare_images,
+                                              extractor or extract_week_with_bedrock)
+    return result
+
+
+def _compare_with_images(config, events_weeks, images, extractor) -> dict:
+    import tempfile
+    image_weeks = []
+    try:
+        with tempfile.TemporaryDirectory() as work:
+            for spec in images:
+                wk = extractor(_prepare_image(spec, work),
+                               model_id=getattr(config, "bedrock_model_id", None),
+                               region=getattr(config, "bedrock_region", None))
+                image_weeks.append(list(wk.events))
+    except Exception as e:
+        logger.warning(f"shadow check: image extraction failed: {e}")
+        return {"error": f"{type(e).__name__}: {e}"[:200]}
+    d = shadow_diff(events_weeks, image_weeks)
+    for line in d["details"]:
+        logger.info(f"shadow check: {line}")
+    return d
+
+
+def shadow_diff(events_weeks: list, image_weeks: list) -> dict:
+    """Compare two readers' events. Key = casefolded, whitespace-collapsed title + start date;
+    within a key, events pair up in time order. Cancelled events are left out on both sides."""
+    import re
+
+    def norm_title(t):
+        return re.sub(r"\s+", " ", (t or "").strip()).casefold()
+
+    def group(weeks):
+        g = {}
+        for evs in weeks:
+            for ev in evs:
+                if getattr(ev, "cancelled", False) or norm_title(ev.title).startswith("canceled:"):
+                    continue
+                st, en = _norm_local(ev.start_datetime), _norm_local(ev.end_datetime)
+                if st is None:
+                    continue
+                g.setdefault((norm_title(ev.title), st.date()), []).append((st, en, ev.title))
+        return {k: sorted(v, key=lambda x: (x[0], x[1] or x[0])) for k, v in g.items()}
+
+    a, b = group(events_weeks), group(image_weeks)
+    out = {"only_events": 0, "only_images": 0, "time_mismatch": 0, "details": []}
+    for key in sorted(set(a) | set(b), key=lambda k: (k[1], k[0])):
+        xa, xb = a.get(key, []), b.get(key, [])
+        for (sa, ea, ta), (sb, eb, _) in zip(xa, xb):
+            if (sa, ea) != (sb, eb):
+                out["time_mismatch"] += 1
+                out["details"].append(f"time_mismatch: {ta} events {sa.isoformat()}-{ea and ea.time()} "
+                                      f"images {sb.isoformat()}-{eb and eb.time()}")
+        for st, _, t in xa[len(xb):]:
+            out["only_events"] += 1
+            out["details"].append(f"only_events: {t} {st.isoformat()}")
+        for st, _, t in xb[len(xa):]:
+            out["only_images"] += 1
+            out["details"].append(f"only_images: {t} {st.isoformat()}")
+    return out
 
 
 def _empty_result(source, error=None):

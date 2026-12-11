@@ -43,6 +43,13 @@ def main():
              "({weeks:[{range:[from,to], events:[{title,start,end,all_day,cancelled,description,url,location}]}]}).",
     )
     parser.add_argument(
+        "--compare-images",
+        nargs="+",
+        metavar="IMG",
+        help="With --events: shadow check. Also read these captures with Bedrock and report a "
+             "diff in the JSON result; never changes what is written.",
+    )
+    parser.add_argument(
         "--expect-weeks",
         nargs="+",
         metavar="YYYY-MM-DD",
@@ -66,7 +73,7 @@ def main():
             weeks = [date.fromisoformat(w) for w in args.expect_weeks] if args.expect_weeks else None
             if args.events:
                 result = sync_from_events(args.config, args.events, dry_run=args.dry_run,
-                                          expect_weeks=weeks)
+                                          expect_weeks=weeks, compare_images=args.compare_images)
             else:
                 if weeks is not None and len(weeks) != len(args.images):
                     raise ValueError("--expect-weeks needs one Monday per --images entry")
