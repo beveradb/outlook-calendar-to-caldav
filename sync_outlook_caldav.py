@@ -6,7 +6,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), 'src')))
 
-from src.sync_tool import sync_outlook_to_caldav, sync_from_images
+from src.sync_tool import sync_outlook_to_caldav, sync_from_images, sync_from_events
 from src.utils.logger import setup_logging
 
 def main():
@@ -37,6 +37,19 @@ def main():
              "captures of one week with '+'). Skips launching Outlook and screenshotting.",
     )
     parser.add_argument(
+        "--events",
+        metavar="JSON",
+        help="Events mode: sync the pgemac agent's Accessibility read of Outlook "
+             "({weeks:[{range:[from,to], events:[{title,start,end,all_day,cancelled,description,url,location}]}]}).",
+    )
+    parser.add_argument(
+        "--compare-images",
+        nargs="+",
+        metavar="IMG",
+        help="With --events: shadow check. Also read these captures with Bedrock and report a "
+             "diff in the JSON result; never changes what is written.",
+    )
+    parser.add_argument(
         "--expect-weeks",
         nargs="+",
         metavar="YYYY-MM-DD",
@@ -51,16 +64,21 @@ def main():
 
     args = parser.parse_args()
 
-    if args.images:
+    if args.images or args.events:
         logger = setup_logging()
-        logger.info(f"Starting parse-only sync of {len(args.images)} capture(s).")
+        logger.info("Starting events-mode sync." if args.events else
+                    f"Starting parse-only sync of {len(args.images)} capture(s).")
         try:
             from datetime import date
             weeks = [date.fromisoformat(w) for w in args.expect_weeks] if args.expect_weeks else None
-            if weeks is not None and len(weeks) != len(args.images):
-                raise ValueError("--expect-weeks needs one Monday per --images entry")
-            result = sync_from_images(args.config, args.images, dry_run=args.dry_run,
-                                      expect_weeks=weeks)
+            if args.events:
+                result = sync_from_events(args.config, args.events, dry_run=args.dry_run,
+                                          expect_weeks=weeks, compare_images=args.compare_images)
+            else:
+                if weeks is not None and len(weeks) != len(args.images):
+                    raise ValueError("--expect-weeks needs one Monday per --images entry")
+                result = sync_from_images(args.config, args.images, dry_run=args.dry_run,
+                                          expect_weeks=weeks)
         except Exception as e:
             logger.exception("Parse-only sync failed")
             result = {"ok": False, "created": 0, "deleted": 0, "per_image": [], "ranges": [],

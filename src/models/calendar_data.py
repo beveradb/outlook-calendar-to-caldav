@@ -24,6 +24,8 @@ class ParsedEvent:
     description: str | None = None
     confidence_score: float = 0.0
     _ical_timezone: str = "America/New_York"
+    url: str | None = None        # Teams join link (events mode); goes in URL + DESCRIPTION
+    all_day: bool = False         # start/end are local midnights; DTEND exclusive
 
 
 @dataclass

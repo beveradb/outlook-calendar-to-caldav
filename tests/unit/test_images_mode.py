@@ -41,6 +41,7 @@ class FakeClient:
     def __init__(self, url, user, pw, verify=True, existing=None):
         self.existing = dict(existing or {})
         self.deleted, self.put = [], []
+        self.put_data = {}
         FakeClient.instances.append(self)
 
     def get_events(self):
@@ -52,6 +53,7 @@ class FakeClient:
 
     def put_event(self, uid, data):
         self.put.append(uid)
+        self.put_data[uid] = data
         return True
 
 

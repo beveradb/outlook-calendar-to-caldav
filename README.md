@@ -184,6 +184,27 @@ AWS_PROFILE=PGE-LZCommonVPC-Dev-514712703977 .venv/bin/python sync_outlook_calda
   `ok`, otherwise 1.
 - The `aws sso login` that runs when credentials have expired times out after 120 s.
 
+**Events mode (since 2026-12-11, the agent's main path).** The agent reads Outlook through the
+Accessibility API instead and hands over exact events, including each meeting's body and Teams join link:
+
+```sh
+.venv/bin/python sync_outlook_caldav.py --config config.json --events events.json \
+    --expect-weeks 2026-12-07 2026-12-14 --json-result result.json [--compare-images w0.png w1.png] [--dry-run]
+```
+
+- `events.json`: `{"weeks": [{"range": ["YYYY-MM-DD", "YYYY-MM-DD"], "events": [{"title", "start", "end",
+  "all_day", "cancelled", "description", "url", "location"}]}]}`. Times are naive America/New_York ISO; all-day
+  events run midnight to the exclusive end midnight. Unknown keys are ignored.
+- It shares the images mode's safety rails (proven ranges, upload first, deletes only future events inside the
+  ranges). Cancelled events aren't written, so an old copy is deleted.
+- Each event's `DESCRIPTION` is "Join Teams meeting: <url>", a blank line, then the body; `URL` is the join link.
+  iCalendar is built with the `icalendar` library (escaping and folding).
+- Events whose CalDAV copy already matches (summary, times, description, URL) aren't PUT again.
+- `--compare-images` (shadow check): also reads those captures with Bedrock and adds
+  `diff: {only_events, only_images, time_mismatch, details}` to the result. It never changes what's written; an
+  extraction failure becomes `diff: {error}`.
+- The result gains `unchanged`, `cancelled` and `source` (`events` | `images`).
+
 The old `scripts/` cron/launchd examples remain for other setups; see `scripts/README.md`.
 
 ---
