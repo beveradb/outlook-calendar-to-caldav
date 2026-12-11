@@ -7,6 +7,7 @@ from src.caldav_client import CalDAVClient, map_parsed_event_to_ical
 from src.models.calendar_data import ParsedEvent
 from src.utils.logger import setup_logging, log_pushbullet_attempt
 from src.lib.pushbullet_notify import send_pushbullet_notification
+import json
 import time
 from typing import Callable, TypeVar
 import logging
@@ -488,13 +489,8 @@ def sync_from_images(config_filepath: str, images: list, dry_run: bool = False,
     """
     import tempfile
     extractor = extractor or extract_week_with_bedrock
-    client_factory = client_factory or CalDAVClient
-    now = now or _dt.now(_tz.utc)
-    archive_dir = archive_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ics_deleted")
-    result = {"ok": False, "created": 0, "deleted": 0, "per_image": [], "ranges": [], "error": None}
-
     config = Config.load_from_file(config_filepath)
-    weeks = []
+    raw = []
     with tempfile.TemporaryDirectory() as work:
         for i, spec in enumerate(images):
             try:
@@ -502,32 +498,110 @@ def sync_from_images(config_filepath: str, images: list, dry_run: bool = False,
                                model_id=getattr(config, "bedrock_model_id", None),
                                region=getattr(config, "bedrock_region", None))
             except Exception as e:   # no OCR fallback here: OCR was replaced for being flaky
-                result["error"] = f"week {i}: extraction failed: {e}"
+                return _empty_result("images", f"week {i}: extraction failed: {e}")
+            raw.append((wk.range_start, wk.range_end, list(wk.events)))
+    return _sync_weeks(config, raw, "images", dry_run=dry_run, client_factory=client_factory,
+                       now=now, archive_dir=archive_dir, expect_weeks=expect_weeks)
+
+
+def load_events_file(events_path: str) -> list:
+    """The agent's --events JSON → [(range_start, range_end, [ParsedEvent])]. Cancelled events
+    are kept (flagged) so the core can count them; unknown keys are ignored."""
+    with open(events_path, encoding="utf-8") as f:
+        data = json.load(f)
+    raw = []
+    for wk in data.get("weeks", []):
+        rng = wk.get("range") or [None, None]
+        try:
+            rs, re_ = _date.fromisoformat(rng[0]), _date.fromisoformat(rng[1])
+        except (TypeError, ValueError):
+            rs = re_ = None
+        evs = []
+        for e in wk.get("events", []):
+            pe = ParsedEvent(start_datetime=str(e.get("start") or ""), end_datetime=str(e.get("end") or ""),
+                             title=str(e.get("title") or "").strip(), location=e.get("location") or None,
+                             description=e.get("description") or None, url=e.get("url") or None,
+                             all_day=bool(e.get("all_day")))
+            pe.cancelled = bool(e.get("cancelled"))
+            evs.append(pe)
+        raw.append((rs, re_, evs))
+    return raw
+
+
+def sync_from_events(config_filepath: str, events_path: str, dry_run: bool = False,
+                     client_factory=None, now=None, archive_dir=None, expect_weeks=None) -> dict:
+    """Sync the agent's Accessibility read of Outlook (--events) with the same rails as images."""
+    config = Config.load_from_file(config_filepath)
+    try:
+        raw = load_events_file(events_path)
+    except (OSError, ValueError) as e:
+        return _empty_result("events", f"could not read events file: {e}")
+    return _sync_weeks(config, raw, "events", dry_run=dry_run, client_factory=client_factory,
+                       now=now, archive_dir=archive_dir, expect_weeks=expect_weeks)
+
+
+def _empty_result(source, error=None):
+    return {"ok": False, "created": 0, "deleted": 0, "unchanged": 0, "cancelled": 0,
+            "per_image": [], "ranges": [], "error": error, "source": source}
+
+
+def _same_event(obj, ical: str) -> bool:
+    """True when the CalDAV copy already has this SUMMARY, times, DESCRIPTION and URL."""
+    from icalendar import Calendar
+
+    def key(text):
+        ve = next(c for c in Calendar.from_ical(text).walk() if c.name == "VEVENT")
+        return tuple(ve.get(k).to_ical() if ve.get(k) is not None else None
+                     for k in ("summary", "dtstart", "dtend", "description", "url")) + \
+            (str(ve["dtstart"].params.get("TZID", "")) if ve.get("dtstart") is not None else "",)
+    try:
+        return key(getattr(obj, "data", None) or str(obj)) == key(ical)
+    except Exception:
+        return False
+
+
+def _sync_weeks(config, raw_weeks, source, dry_run=False, client_factory=None, now=None,
+                archive_dir=None, expect_weeks=None) -> dict:
+    """
+    The shared sync core. raw_weeks = [(range_start, range_end, [ParsedEvent])], one per week.
+    Every week must prove its range; nothing is deleted or created unless ALL weeks do.
+    Uploads first (stable UIDs; unchanged copies are skipped), then deletes future events in
+    the proven ranges that weren't just written. Events flagged .cancelled are not written.
+    """
+    client_factory = client_factory or CalDAVClient
+    now = now or _dt.now(_tz.utc)
+    archive_dir = archive_dir or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ics_deleted")
+    result = _empty_result(source)
+    if expect_weeks is not None and len(expect_weeks) != len(raw_weeks):
+        result["error"] = f"expected {len(expect_weeks)} weeks, got {len(raw_weeks)}; not syncing"
+        return result
+
+    weeks = []
+    for i, (rs, re_, events) in enumerate(raw_weeks):
+        if rs is None or re_ is None:
+            result["error"] = f"week {i}: could not read the week's date range; not syncing"
+            return result
+        if (re_ - rs).days > 6:
+            result["error"] = f"week {i}: implausible range {rs}..{re_}; not syncing"
+            return result
+        if expect_weeks is not None:
+            monday = expect_weeks[i]
+            if rs != monday or (re_ - monday).days > 6:
+                result["error"] = (f"week {i}: capture shows {rs}..{re_}, "
+                                   f"expected the week of {monday}; not syncing")
                 return result
-            if wk.range_start is None or wk.range_end is None:
-                result["error"] = f"week {i}: could not read the week's date range; not syncing"
+        kept = []
+        for ev in events:
+            st, en = _norm_local(ev.start_datetime), _norm_local(ev.end_datetime)
+            if st is None or en is None or en <= st:
+                result["error"] = f"week {i}: unreadable event times ({ev.start_datetime} - {ev.end_datetime}); not syncing"
                 return result
-            if (wk.range_end - wk.range_start).days > 6:
-                result["error"] = f"week {i}: implausible range {wk.range_start}..{wk.range_end}; not syncing"
-                return result
-            if expect_weeks is not None:
-                monday = expect_weeks[i]
-                if wk.range_start != monday or (wk.range_end - monday).days > 6:
-                    result["error"] = (f"week {i}: capture shows {wk.range_start}..{wk.range_end}, "
-                                       f"expected the week of {monday}; not syncing")
-                    return result
-            kept = []
-            for ev in wk.events:
-                st, en = _norm_local(ev.start_datetime), _norm_local(ev.end_datetime)
-                if st is None or en is None or en <= st:
-                    result["error"] = f"week {i}: unreadable event times ({ev.start_datetime} - {ev.end_datetime}); not syncing"
-                    return result
-                ev.start_datetime, ev.end_datetime = st.isoformat(), en.isoformat()
-                if wk.range_start <= st.date() <= wk.range_end:
-                    kept.append(ev)
-                else:
-                    logger.warning(f"week {i}: dropping event dated {st.date()} outside {wk.range_start}..{wk.range_end}")
-            weeks.append((wk.range_start, wk.range_end, kept))
+            ev.start_datetime, ev.end_datetime = st.isoformat(), en.isoformat()
+            if rs <= st.date() <= re_:
+                kept.append(ev)
+            else:
+                logger.warning(f"week {i}: dropping event dated {st.date()} outside {rs}..{re_}")
+        weeks.append((rs, re_, kept))
 
     for a in range(len(weeks)):
         for b in range(a + 1, len(weeks)):
@@ -547,13 +621,16 @@ def sync_from_images(config_filepath: str, images: list, dry_run: bool = False,
         weeks[idx] = (s_, e_, uniq)
 
     result["ranges"] = [[s.isoformat(), e.isoformat()] for s, e, _ in weeks]
-    result["per_image"] = [len(k) for _, _, k in weeks]
+    result["per_image"] = [len([ev for ev in k if not getattr(ev, "cancelled", False)]) for _, _, k in weeks]
 
     # Build every event before touching CalDAV, so nothing can fail between delete and create.
     et = _ZoneInfo("America/New_York")
     to_create = []
     for _, _, kept in weeks:
         for ev in kept:
+            if getattr(ev, "cancelled", False):
+                result["cancelled"] += 1
+                continue   # not written, so the delete pass removes any old copy
             if _dt.fromisoformat(ev.end_datetime).replace(tzinfo=et) <= now:
                 continue   # already ended: kept on CalDAV (never deleted), so re-creating would duplicate it
             uid = _stable_uid(ev.title, ev.start_datetime)
@@ -563,11 +640,20 @@ def sync_from_images(config_filepath: str, images: list, dry_run: bool = False,
     client = client_factory(config.caldav_url, config.caldav_username, config.caldav_password,
                             getattr(config, "verify_ssl", True))
     existing = _retry(client.get_events, retries=3, delay=RETRY_DELAY_S)
+    by_uid = {}
+    for url, obj in existing.items():
+        b = _event_bounds_utc(obj)
+        if b is not None and b[3]:
+            by_uid[b[3]] = obj
 
     # 1) Upload first. UIDs are stable, so a PUT overwrites the existing copy of the same
     #    event; if an upload fails, nothing has been deleted yet and the old events stay.
     new_uids = set()
     for ev, ical, uid in to_create:
+        new_uids.add(uid)
+        if uid in by_uid and _same_event(by_uid[uid], ical):
+            result["unchanged"] += 1
+            continue
         if dry_run:
             logger.info(f"[DRY RUN] Would create {uid}")
         else:
@@ -576,7 +662,6 @@ def sync_from_images(config_filepath: str, images: list, dry_run: bool = False,
             except Exception as e:
                 result["error"] = f"could not create event {uid}: {e}"
                 return result
-        new_uids.add(uid)
         result["created"] += 1
 
     # 2) Then delete future events in the synced weeks that weren't just (re)written.
