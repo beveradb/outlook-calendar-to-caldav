@@ -52,92 +52,91 @@ class CalDAVClient(ICalendarRepository):
         self.calendar.add_event(ical_data)
         return True
 
+def _ny_timezone():
+    """Concise VTIMEZONE for America/New_York (US rules since 2007)."""
+    from icalendar import Timezone, TimezoneStandard, TimezoneDaylight
+    from datetime import datetime, timedelta
+    tz = Timezone()
+    tz.add("TZID", "America/New_York")
+    tz.add("X-LIC-LOCATION", "America/New_York")
+    std = TimezoneStandard()
+    std.add("DTSTART", datetime(1970, 11, 1, 2, 0, 0))
+    std.add("RRULE", {"FREQ": "YEARLY", "BYMONTH": 11, "BYDAY": "1SU"})
+    std.add("TZNAME", "EST")
+    std.add("TZOFFSETFROM", timedelta(hours=-4))
+    std.add("TZOFFSETTO", timedelta(hours=-5))
+    day = TimezoneDaylight()
+    day.add("DTSTART", datetime(1970, 3, 8, 2, 0, 0))
+    day.add("RRULE", {"FREQ": "YEARLY", "BYMONTH": 3, "BYDAY": "2SU"})
+    day.add("TZNAME", "EDT")
+    day.add("TZOFFSETFROM", timedelta(hours=-5))
+    day.add("TZOFFSETTO", timedelta(hours=-4))
+    tz.add_component(std)
+    tz.add_component(day)
+    return tz
+
+
+def event_description(event: ParsedEvent) -> str | None:
+    """DESCRIPTION text: the join link first (when there is one), then the body."""
+    parts = []
+    if getattr(event, "url", None):
+        parts.append(f"Join Teams meeting: {event.url}")
+    if event.description:
+        parts.append(event.description)
+    return "\n\n".join(parts) or None
+
+
 def map_parsed_event_to_ical(event: ParsedEvent, uid: str = None) -> tuple[str, str]:
     """
-    Convert a ParsedEvent object to an iCalendar (VCALENDAR) string and generate a UID.
-    Args:
-        event: ParsedEvent instance
-        timezone: 'America/New_York' (default) or 'UTC' for test compatibility
-    Returns:
-        Tuple of (iCalendar string, UID)
+    Convert a ParsedEvent to an iCalendar (VCALENDAR) string, built with the `icalendar`
+    library so text is escaped and folded per RFC 5545. Returns (iCalendar string, UID).
+    Timed events use TZID=America/New_York local times (or UTC when _ical_timezone == "UTC");
+    all-day events use DATE values with an exclusive DTEND.
     """
-    from datetime import datetime
-    from datetime import timezone as dt_timezone
-    import pytz
+    from datetime import datetime, timezone as dt_timezone
     import uuid
+    import pytz
+    from icalendar import Calendar, Event, vDatetime, vText
 
-    def to_dt(dt_str, tz):
-        dt = datetime.strptime(dt_str, "%Y-%m-%dT%H:%M:%S")
-        if tz == "UTC":
-            dt_utc = pytz.utc.localize(dt)
-            return dt_utc.strftime("%Y%m%dT%H%M%SZ")
-        else:
-            eastern = pytz.timezone("America/New_York")
-            dt_eastern = eastern.localize(dt)
-            return dt_eastern.strftime("%Y%m%dT%H%M%S")
-
-    # Default to America/New_York unless overridden
     event_timezone = getattr(event, "_ical_timezone", "America/New_York")
-    dtstamp = to_dt(event.start_datetime, event_timezone)
-    dtstart = to_dt(event.start_datetime, event_timezone)
-    dtend = to_dt(event.end_datetime, event_timezone)
-
     event_uid = uid or uuid.uuid4().hex[:12]
-    now_utc = datetime.now(dt_timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    ical_lines = [
-        "BEGIN:VCALENDAR",
-        "VERSION:2.0",
-        "CALSCALE:GREGORIAN",
-        "PRODID:-//calendar-sync//EN",
-        f"X-WR-TIMEZONE:{event_timezone}",
-    ]
-    # Add concise VTIMEZONE for America/New_York
-    if event_timezone == "America/New_York":
-        ical_lines.extend([
-            "BEGIN:VTIMEZONE",
-            "TZID:America/New_York",
-            "BEGIN:STANDARD",
-            "DTSTART:19701101T020000",
-            "RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU",
-            "TZNAME:EST",
-            "TZOFFSETFROM:-0400",
-            "TZOFFSETTO:-0500",
-            "END:STANDARD",
-            "BEGIN:DAYLIGHT",
-            "DTSTART:19700308T020000",
-            "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU",
-            "TZNAME:EDT",
-            "TZOFFSETFROM:-0500",
-            "TZOFFSETTO:-0400",
-            "END:DAYLIGHT",
-            "X-LIC-LOCATION:America/New_York",
-            "END:VTIMEZONE"
-        ])
-    ical_lines.extend([
-        "BEGIN:VEVENT",
-        f"UID:{event_uid}",
-        f"DTSTAMP:{now_utc}",
-        f"CREATED:{now_utc}",
-        f"LAST-MODIFIED:{now_utc}",
-        "SEQUENCE:0",
-        "STATUS:CONFIRMED",
-        "TRANSP:OPAQUE",
-    ])
-    if event_timezone == "UTC":
-        ical_lines.append(f"DTSTART:{dtstart}")
-        ical_lines.append(f"DTEND:{dtend}")
+    now_utc = datetime.now(dt_timezone.utc).replace(microsecond=0)
+    start = datetime.strptime(event.start_datetime, "%Y-%m-%dT%H:%M:%S")
+    end = datetime.strptime(event.end_datetime, "%Y-%m-%dT%H:%M:%S")
+
+    cal = Calendar()
+    cal.add("VERSION", "2.0")
+    cal.add("CALSCALE", "GREGORIAN")
+    cal.add("PRODID", "-//calendar-sync//EN")
+    cal.add("X-WR-TIMEZONE", event_timezone)
+    if event_timezone == "America/New_York" and not getattr(event, "all_day", False):
+        cal.add_component(_ny_timezone())
+
+    ve = Event()
+    ve.add("UID", event_uid)
+    ve.add("DTSTAMP", now_utc)
+    ve.add("CREATED", now_utc)
+    ve.add("LAST-MODIFIED", now_utc)
+    ve.add("SEQUENCE", 0)
+    ve.add("STATUS", "CONFIRMED")
+    ve.add("TRANSP", "OPAQUE")
+    if getattr(event, "all_day", False):
+        ve.add("DTSTART", start.date())
+        ve.add("DTEND", end.date())
+    elif event_timezone == "UTC":
+        ve.add("DTSTART", pytz.utc.localize(start))
+        ve.add("DTEND", pytz.utc.localize(end))
     else:
-        ical_lines.append(f"DTSTART;TZID=America/New_York:{dtstart}")
-        ical_lines.append(f"DTEND;TZID=America/New_York:{dtend}")
-    ical_lines.append(f"SUMMARY:{event.title}")
-
+        # TZID param + naive local value, matching the VTIMEZONE above
+        ve.add("DTSTART", vDatetime(start), parameters={"TZID": "America/New_York"})
+        ve.add("DTEND", vDatetime(end), parameters={"TZID": "America/New_York"})
+    ve.add("SUMMARY", event.title)
     if event.location:
-        ical_lines.append(f"LOCATION:{event.location}")
-    if event.description:
-        ical_lines.append(f"DESCRIPTION:{event.description}")
-
-    ical_lines.extend([
-        "END:VEVENT",
-        "END:VCALENDAR"
-    ])
-    return "\n".join(ical_lines), event_uid
+        ve.add("LOCATION", event.location)
+    desc = event_description(event)
+    if desc:
+        ve.add("DESCRIPTION", desc)
+    if getattr(event, "url", None):
+        ve.add("URL", event.url)
+    cal.add_component(ve)
+    return cal.to_ical().decode("utf-8"), event_uid
